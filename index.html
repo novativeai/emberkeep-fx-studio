@@ -123,6 +123,8 @@
       <canvas id="spritePrev" width="128" height="128"></canvas>
       <div class="col">
         <button id="replaceSprite">⤒ Replace sprite…</button>
+        <button id="loadRig" title="Upload a rigged character folder (e.g. red-dragon/) — its idle plays in the preview">🐉 Character folder…</button>
+        <button id="removeRig" style="display:none">✖ Remove character</button>
         <button id="revertSprite">↺ Revert to placeholder</button>
       </div>
     </div>
@@ -143,6 +145,7 @@
 
   <input type="file" id="fileSprite" accept="image/png,image/webp" />
   <input type="file" id="fileProject" accept="application/json" />
+  <input type="file" id="fileRig" webkitdirectory directory />
 
 <script>
 'use strict';
@@ -376,6 +379,111 @@ function drawShape(g, shape, s) {
   g.closePath(); g.fill();
 }
 
+/* ----------------------------- ground shadow -------------------------- */
+// Realistic soft shadow used under every element (radial-gradient opacity +
+// blur). The same spec ships in the export so the GAME draws identical shadows
+// for all merge elements.
+const SHADOW = { color: '#000000', opacity: 0.42, radiusXFactor: 0.46, aspect: 0.30, blurPx: 6, yOffsetFactor: 0.42 };
+function drawShadow(g, cx, baseY, size, alpha) {
+  const rx = SHADOW.radiusXFactor * size; if (rx < 1.5 || alpha <= 0.01) return;
+  const o = SHADOW.opacity * clamp01(alpha);
+  g.save();
+  g.filter = `blur(${SHADOW.blurPx}px)`;
+  g.translate(cx, baseY); g.scale(1, SHADOW.aspect);
+  const grad = g.createRadialGradient(0, 0, 0, 0, 0, rx);
+  grad.addColorStop(0, `rgba(0,0,0,${o})`);
+  grad.addColorStop(0.5, `rgba(0,0,0,${o * 0.62})`);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = grad; g.beginPath(); g.arc(0, 0, rx, 0, 6.2832); g.fill();
+  g.restore();
+}
+
+/* ----------------------------- rigged character ----------------------- */
+// A compact port of the rigger's animator engine (tools/rigger/animator.html):
+// loads a self-contained rig.json (embedded images) and plays its IDLE so the
+// FX can be tested against the real animated character. Adaptive driver:
+// anchor (rotate child subtree) → pin-chain (wave deform) → bare-layer.
+const TAU = Math.PI * 2, D2R = Math.PI / 180;
+const clampN = (v, a, b) => Math.max(a, Math.min(b, v));
+const RIG = {};        // element key -> RigChar
+let rigClock = 0;      // seconds, advances every frame so idle plays continuously
+const RMIRROR = { wing_left: 'wing_right', wing_right: 'wing_left', hand_left: 'hand_right', hand_right: 'hand_left',
+  foot_left: 'foot_right', foot_right: 'foot_left', eyelid_left: 'eyelid_right', eyelid_right: 'eyelid_left' };
+class RigChar {
+  constructor(doc, onReady) {
+    this.layers = []; this.anchorByChild = {}; this.pinsByLayer = {}; this.chains = {};
+    this.root = null; this.bounds = null; this.ready = false; this.character = doc.character || 'character';
+    let pending = (doc.layers || []).length; if (!pending) return;
+    doc.layers.slice().sort((a, b) => a.z - b.z).forEach((ld) => {
+      const img = new Image();
+      img.onload = () => { this.layers.push({ ...ld, img }); if (--pending === 0) this.finish(doc, onReady); };
+      img.onerror = () => { if (--pending === 0) this.finish(doc, onReady); };
+      img.src = (doc.images || {})[ld.file] || '';
+    });
+  }
+  finish(doc, onReady) {
+    this.layers.sort((a, b) => a.z - b.z);
+    for (const a of doc.anchors || []) this.anchorByChild[a.childLayer] = a;
+    for (const p of doc.pins || []) { if (p.name === 'root_ground') continue; (this.pinsByLayer[p.layer] ??= []).push(p); if (p.chain) (this.chains[p.chain] ??= []).push(p); }
+    for (const k in this.pinsByLayer) this.pinsByLayer[k].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    for (const k in this.chains) this.chains[k].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    const rootPin = (doc.pins || []).find((p) => p.name === 'root_ground');
+    this.bounds = doc.bounds || this.unionBounds();
+    this.root = rootPin ? { x: rootPin.rig.x, y: rootPin.rig.y } : { x: this.bounds.x + this.bounds.width / 2, y: this.bounds.y + this.bounds.height * 0.84 };
+    this.ready = true; if (onReady) onReady();
+  }
+  unionBounds() { let a = 1e9, b = 1e9, c = -1e9, d = -1e9; for (const l of this.layers) { a = Math.min(a, l.x); b = Math.min(b, l.y); c = Math.max(c, l.x + l.width); d = Math.max(d, l.y + l.height); } return { x: a, y: b, width: c - a, height: d - b }; }
+  layerOf(n) { return this.layers.find((l) => l.name === n); }
+  hasLayer(n) { return this.layers.some((l) => l.name === n); }
+  perspAmp(part, amp) { const l = this.layerOf(part); if (!l) return amp; const zmax = Math.max(...this.layers.map((x) => x.z), 1); return amp * (0.78 + 0.22 * (l.z / zmax)); }
+  drive(F, part, deg) {
+    const l = this.layerOf(part), a = this.anchorByChild[part];
+    if (a) { F.anchorAngle[a.name] = (F.anchorAngle[a.name] ?? 0) + deg * D2R; return; }
+    const pins = this.pinsByLayer[part]; if (pins && pins.length) { F.layerExtra[part] = { pivot: { x: pins[0].rig.x, y: pins[0].rig.y }, angle: (F.layerExtra[part]?.angle ?? 0) + deg * D2R }; return; }
+    const twin = RMIRROR[part] ? this.anchorByChild[RMIRROR[part]] : null;
+    if (l && twin) { F.layerExtra[part] = { pivot: { x: 2 * this.root.x - twin.rig.x, y: twin.rig.y }, angle: (F.layerExtra[part]?.angle ?? 0) + deg * D2R }; return; }
+    if (l) F.layerExtra[part] = { pivot: { x: l.x + l.width * 0.5, y: l.y + l.height * 0.92 }, angle: (F.layerExtra[part]?.angle ?? 0) + deg * D2R };
+  }
+  driveWave(F, chainName, owner, amp, phase) { const chain = this.chains[chainName]; if (chain && chain.length >= 2) { F.wave[owner ?? chain[0].layer] = { chain, amp, phase }; return; } if (owner && this.hasLayer(owner)) this.drive(F, owner, amp * 0.5 * Math.sin(phase)); }
+  idleFrame(t) {
+    const F = { root: { dx: 0, dy: 0, rot: 0, sx: 1, sy: 1 }, anchorAngle: {}, layerExtra: {}, wave: {} };
+    F.root.sy = 1 + 0.007 * Math.sin(t * TAU * 0.5);   // gentle breathe (game-tuned amplitude)
+    F.root.dy = -1.4 * Math.sin(t * TAU * 0.5);
+    this.drive(F, 'head', 2.2 * Math.sin(t * TAU * 0.33));
+    this.driveWave(F, 'tail', 'body_tail', 9 + 3 * Math.sin(t), Math.sin(t * TAU * 0.4) * 1.4);
+    this.drive(F, 'wing_left', this.perspAmp('wing_left', 2.2) * Math.sin(t * TAU * 0.5 + 0.3));
+    this.drive(F, 'wing_right', -this.perspAmp('wing_right', 2.2) * Math.sin(t * TAU * 0.5 + 0.3));
+    const ph = (t % 3.1) / 3.1, closed = ph > 0.92 ? 1 - Math.abs((ph - 0.96) / 0.04) : 0;
+    for (const part of ['eyelid_left', 'eyelid_right']) if (this.hasLayer(part)) F.wave[part] = { blinkScaleY: clampN(1 - closed, 0.06, 1) };
+    return F;
+  }
+  around(g, px, py, rot, sx = 1, sy = 1) { g.translate(px, py); g.rotate(rot); g.scale(sx, sy); g.translate(-px, -py); }
+  drawWaved(g, l, wave) {
+    const { img, x, y, width: w, height: h } = l;
+    if (wave.blinkScaleY !== undefined) { g.save(); this.around(g, x + w / 2, y + h * 0.3, 0, 1, wave.blinkScaleY); g.drawImage(img, x, y, w, h); g.restore(); return; }
+    const chain = wave.chain, first = chain[0].norm, last = chain[chain.length - 1].norm;
+    const horiz = Math.abs(last.x - first.x) >= Math.abs(last.y - first.y), N = 26, waves = 1.1, amp = wave.amp;
+    if (horiz) { const sw = w / N, rootU = first.x, span = (last.x - rootU) || 1; for (let i = 0; i < N; i++) { const u = (i + 0.5) / N, ramp = clampN((u - rootU) / span, 0, 1), dy = amp * ramp * Math.sin(wave.phase - u * waves * TAU); g.drawImage(img, i * sw, 0, sw, h, x + i * sw, y + dy, sw + 0.6, h); } }
+    else { const sh = h / N, rootV = first.y, span = (rootV - last.y) || 1; for (let i = 0; i < N; i++) { const v = (i + 0.5) / N, ramp = clampN((rootV - v) / span, 0, 1), dx = amp * ramp * Math.sin(wave.phase - v * waves * TAU); g.drawImage(img, 0, i * sh, w, sh, x + dx, y + i * sh, w, sh + 0.6); } }
+  }
+  draw(g, x, y, size, alpha, t) {
+    if (!this.ready) return; const b = this.bounds, s = size / Math.max(b.width, b.height) * 1.35, F = this.idleFrame(t);
+    g.save(); g.globalAlpha = clamp01(alpha);
+    g.translate(x, y); g.scale(s, s); g.translate(-(b.x + b.width / 2), -(b.y + b.height / 2));
+    for (const l of this.layers) {
+      g.save();
+      g.translate(F.root.dx, F.root.dy); this.around(g, this.root.x, this.root.y, F.root.rot, F.root.sx, F.root.sy);
+      const chain = []; let cur = l.name; const guard = new Set();
+      while (this.anchorByChild[cur] && !guard.has(cur)) { guard.add(cur); const a = this.anchorByChild[cur]; chain.push(a); cur = a.parentLayer; }
+      for (let i = chain.length - 1; i >= 0; i--) { const a = chain[i]; this.around(g, a.rig.x, a.rig.y, F.anchorAngle[a.name] ?? 0); }
+      const ex = F.layerExtra[l.name]; if (ex) this.around(g, ex.pivot.x, ex.pivot.y, ex.angle);
+      const wave = F.wave[l.name]; if (wave) this.drawWaved(g, l, wave); else g.drawImage(l.img, l.x, l.y, l.width, l.height);
+      g.restore();
+    }
+    g.restore();
+  }
+}
+
 /* ----------------------------- main stage ----------------------------- */
 const stageCanvas = document.getElementById('stage');
 const sg = stageCanvas.getContext('2d');
@@ -392,6 +500,7 @@ function fireFX(list, ox, oy, color) { for (const k of list) { const p = presetB
 
 function tick(now) {
   const dt = Math.min(0.05, (now - stage.last) / 1000); stage.last = now;
+  rigClock = now / 1000; // continuous clock so any uploaded character keeps idling
   const el = elById(S.selKey); const ev = EVENTS[S.selEvent];
   const t = now - stage.t0; // ms into the cycle
   const cx = stage.w / 2, cy = stage.h / 2 + 14;
@@ -403,9 +512,6 @@ function tick(now) {
   // draw
   sg.setTransform(stage.dpr, 0, 0, stage.dpr, 0, 0);
   sg.clearRect(0, 0, stage.w, stage.h);
-  // ground shadow
-  sg.save(); sg.globalAlpha = 0.5; sg.fillStyle = '#0d0a12';
-  sg.beginPath(); sg.ellipse(cx, cy + 96, 92, 22, 0, 0, 6.2832); sg.fill(); sg.restore();
 
   if (el && IMG[el.key]) {
     if (S.selEvent === 'appear') drawAppear(el, t, ev, cx, cy);
@@ -426,6 +532,9 @@ function tick(now) {
 }
 
 function drawSprite(el, x, y, size, alpha) {
+  drawShadow(sg, x, y + size * SHADOW.yOffsetFactor, size, alpha); // realistic ground shadow
+  const rig = RIG[el.key];
+  if (rig && rig.ready) { rig.draw(sg, x, y, size, alpha, rigClock); return; } // animated idle stand-in
   const img = IMG[el.key]; if (!img) return;
   sg.globalAlpha = clamp01(alpha); sg.drawImage(img, x - size / 2, y - size / 2, size, size); sg.globalAlpha = 1;
 }
@@ -491,11 +600,13 @@ function renderCatalogue() {
     const card = document.createElement('div');
     card.className = 'ecard' + (e.key === S.selKey ? ' active' : '');
     const cfg = S.config[e.key]; const nfx = cfg.appear.length + cfg.merge.length;
+    const rigged = RIG[e.key] && RIG[e.key].ready;
     card.innerHTML = `<canvas width="76" height="76"></canvas><div class="meta"><div class="nm">${e.label}</div>`
-      + `<div class="sub">${e.chain === 'special' ? 'special' : 'tier ' + e.tier}${cfg.sprite ? ' · custom art' : ''}</div>`
+      + `<div class="sub">${e.chain === 'special' ? 'special' : 'tier ' + e.tier}${cfg.sprite ? ' · custom' : ''}${rigged ? ' · 🐉' : ''}</div>`
       + `<div class="fxn">✨${cfg.appear.length} · 💥${cfg.merge.length}</div></div>`;
     const mc = card.querySelector('canvas'); const mg = mc.getContext('2d');
-    if (IMG[e.key]) mg.drawImage(IMG[e.key], 0, 0, 76, 76);
+    if (rigged) RIG[e.key].draw(mg, 38, 42, 70, 1, 0);
+    else if (IMG[e.key]) mg.drawImage(IMG[e.key], 0, 0, 76, 76);
     card.onclick = () => selectElement(e.key);
     catEl.appendChild(card);
   }
@@ -518,9 +629,12 @@ function renderFXGrid() {
 function refreshPanel() {
   const el = elById(S.selKey);
   document.getElementById('selName').textContent = el.label;
-  // sprite preview
+  // sprite preview (shows the rigged character's rest pose when one is loaded)
   const pc = document.getElementById('spritePrev'); const pg = pc.getContext('2d');
-  pg.clearRect(0, 0, 128, 128); if (IMG[el.key]) pg.drawImage(IMG[el.key], 0, 0, 128, 128);
+  pg.clearRect(0, 0, 128, 128);
+  if (RIG[el.key] && RIG[el.key].ready) RIG[el.key].draw(pg, 64, 70, 116, 1, 0);
+  else if (IMG[el.key]) pg.drawImage(IMG[el.key], 0, 0, 128, 128);
+  document.getElementById('removeRig').style.display = RIG[el.key] && RIG[el.key].ready ? '' : 'none';
   // event tabs + stage bar
   for (const id of ['tabAppear', 'tabMerge']) document.getElementById(id).classList.toggle('on', document.getElementById(id).dataset.ev === S.selEvent);
   document.getElementById('evAppear').classList.toggle('active', S.selEvent === 'appear');
@@ -562,6 +676,25 @@ document.getElementById('revertSprite').onclick = () => {
   S.config[S.selKey].sprite = null; loadSprite(S.selKey, placeholderSprite(elById(S.selKey)), () => { refreshPanel(); renderCatalogue(); save(); });
   say(`Reverted <b>${elById(S.selKey).label}</b> to its placeholder.`);
 };
+// upload a rigged character FOLDER (e.g. red-dragon/) → play its idle in the preview
+document.getElementById('loadRig').onclick = () => document.getElementById('fileRig').click();
+document.getElementById('fileRig').onchange = (e) => {
+  const files = [...e.target.files];
+  const rigFile = files.find((f) => f.name.endsWith('.rig.json')) || files.find((f) => f.name.endsWith('.json') && !/project/i.test(f.name));
+  e.target.value = '';
+  if (!rigFile) { say('No <b>.rig.json</b> in that folder — pick a rigged character folder (e.g. red-dragon/).'); return; }
+  const r = new FileReader();
+  r.onload = () => {
+    let doc; try { doc = JSON.parse(r.result); } catch (err) { say('That rig file could not be parsed.'); return; }
+    const key = S.selKey; say(`Loading character <b>${doc.character || rigFile.name}</b>…`);
+    RIG[key] = new RigChar(doc, () => { refreshPanel(); renderCatalogue(); restartStage(); say(`<b>${elById(key).label}</b> now previews the <b>${RIG[key].character}</b> idle — FX play on the live character.`); });
+  };
+  r.readAsText(rigFile);
+};
+document.getElementById('removeRig').onclick = () => {
+  delete RIG[S.selKey]; refreshPanel(); renderCatalogue(); restartStage();
+  say(`Removed the character from <b>${elById(S.selKey).label}</b> — back to its sprite.`);
+};
 
 /* ----------------------------- persistence ---------------------------- */
 function save() { try { localStorage.setItem(FX_KEY, JSON.stringify({ v: 1, config: S.config, selKey: S.selKey, selEvent: S.selEvent, mergeCount: S.mergeCount })); } catch (e) {} }
@@ -583,13 +716,20 @@ function buildDoc() {
   const elements = ELEMENTS.map((e) => {
     const cfg = S.config[e.key]; const file = e.key + '.png';
     if (cfg.sprite) images[file] = cfg.sprite;
+    const rigged = RIG[e.key] && RIG[e.key].ready;
     return { key: e.key, label: e.label, chain: e.chain, tier: e.tier, color: e.color, next: e.next,
-      sprite: { custom: !!cfg.sprite, file }, fx: { appear: cfg.appear.slice(), merge: cfg.merge.slice() } };
+      sprite: { custom: !!cfg.sprite, file },
+      rig: rigged ? { character: RIG[e.key].character } : null,  // resolve the rig from game assets; plays idle
+      fx: { appear: cfg.appear.slice(), merge: cfg.merge.slice() } };
   });
   return {
     format: 'emberkeep-merge-fx', version: 1,
-    note: 'FX + spawn/merge animation for every merge element. Replay events[ev].sprite (the structural motion) and fire each element.fx[ev] preset (from fxPresets) at the element centre. All values resolved — see fxParamSpec.',
+    note: 'FX + spawn/merge animation for every merge element. Under each element draw `shadow`. Replay events[ev].sprite (the structural motion) and fire each element.fx[ev] preset (from fxPresets) at the element centre. If element.rig is set, render that character (idle) instead of the sprite. All values resolved — see fxParamSpec.',
     mergeRule: { minGroup: EVENTS.merge.minGroup },
+    // soft ground shadow drawn under EVERY merge element (radial-gradient opacity + blur).
+    shadow: { type: 'radialGradient', color: SHADOW.color, opacity: SHADOW.opacity,
+      radiusXFactor: SHADOW.radiusXFactor, aspect: SHADOW.aspect, blurPx: SHADOW.blurPx, yOffsetFactor: SHADOW.yOffsetFactor,
+      note: 'Ellipse under the element: radiusX = radiusXFactor*spriteSize, radiusY = radiusX*aspect, centred at spriteCentre + (0, yOffsetFactor*spriteSize). Fill a radial gradient rgba(0,0,0,opacity) at centre → transparent at the edge, with a gaussian blur of blurPx. Scales with the element and multiplies opacity by the element alpha.' },
     events: EVENTS,
     fxParamSpec: FX_PARAM_SPEC,
     fxPresets: FX_PRESETS,
